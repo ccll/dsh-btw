@@ -607,14 +607,17 @@ async function runSideAgent(ctx, invocation, question, config, threadKey) {
 
   let activation
   try {
+    // DSH >= 0.2.1-rc.2 flattened SubagentActivationSpec: `prompt`, `parent` and
+    // `agentOptions` are top-level fields and the nested `request` wrapper is
+    // gone (docs/upgrade-guide/v0.2.1-rc.2/subagent-activation-options). The
+    // runtime reads `spec.parent.id` before any provider work, so the old
+    // wrapper made it throw `Cannot read properties of undefined (reading 'id')`.
     activation = await subagents.startActivation({
       provider: config.childProvider,
       label: `侧问：${question.slice(0, 48)}`,
-      request: {
-        prompt: [{ type: 'text', text: frameThread(question, turns) }],
-        parent,
-        ...(Object.keys(agentOptions).length === 0 ? {} : { agentOptions }),
-      },
+      prompt: [{ type: 'text', text: frameThread(question, turns) }],
+      parent,
+      ...(Object.keys(agentOptions).length === 0 ? {} : { agentOptions }),
       signal: controller.signal,
       delivery: 'caller',
     })
