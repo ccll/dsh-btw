@@ -7,17 +7,22 @@ const endMarker = 'const md = { renderMarkdown }'
 const stop = source.indexOf(endMarker, start)
 if (stop < 0) { console.log('FAIL no renderer binding'); process.exit(2) }
 const section = source.slice(start, stop)
-const h = (tag, props, ...children) => ({ tag, props, children: children.flat() })
+const h = (tag, props, ...children) => ({ tag, props, children: children.flat(Infinity) })
 const React = { createElement: h }
 const factory = new Function('React', 'h', section + '\nreturn { renderMarkdown }')
 const api = factory(React, h)
 const cases = JSON.parse(process.argv[3])
 let failures = 0
+/** Depth-first tag search: a block may be wrapped (a table in a scroll wrapper, inline markup in a paragraph). */
+const hasTag = (nodes, tag) => (nodes ?? []).some((n) => n !== null && typeof n === 'object'
+  && (n.tag === tag || hasTag(n.children, tag)))
 for (const [name, input, expected] of cases) {
   let nodes
   try { nodes = api.renderMarkdown(input) } catch (e) { console.log('FAIL ' + name + ': ' + e.message); failures++; continue }
-  const tags = (nodes ?? []).map((n) => n.tag)
-  if (!tags.includes(expected)) { console.log('FAIL ' + name + ': expected ' + expected + ' got ' + tags.join(',')); failures++ }
+  const tags = []
+  const collect = (list) => { for (const n of list ?? []) { if (n !== null && typeof n === 'object') { tags.push(n.tag); collect(n.children) } } }
+  collect(nodes)
+  if (!hasTag(nodes, expected)) { console.log('FAIL ' + name + ': expected ' + expected + ' got ' + tags.join(',')); failures++ }
   else console.log('ok   ' + name + ': ' + tags.join(','))
 }
 const empty = api.renderMarkdown('')

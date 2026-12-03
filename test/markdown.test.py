@@ -2,8 +2,9 @@
 
 The renderer lives inside the client bundle (dsh.client allows one browser entry
 per package), so the test extracts that section and exercises it with a stub
-React, keeping the assertions that matter: block/inline support and the
-guarantee that raw HTML never becomes an element.
+React, keeping the assertions that matter: block/inline support (including GFM
+tables and repository-relative references) and the guarantee that raw HTML never
+becomes an element.
 """
 
 import json
@@ -12,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-PLUGIN = Path(r"D:\ExplorerDownload\WorkBuddyWorkDirectory\plugins\dsh-btw")
+PLUGIN = Path(__file__).resolve().parent.parent
 CLIENT = PLUGIN / "client.js"
 
 CASES = [
@@ -23,6 +24,11 @@ CASES = [
     ("fence", "```js\nconst x = 1\n```", "pre"),
     ("quote", "> quoted line", "blockquote"),
     ("plain", "just text", "div"),
+    ("table", "| a | b |\n| --- | --- |\n| 1 | 2 |", "table"),
+    ("table-align", "| l | c | r |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |", "table"),
+    ("table-inline", "| **b** | `c` |\n| --- | --- |\n| 1 | [x](https://example.com) |", "table"),
+    ("table-after-text", "text\n\n| a | 1 |\n|:---:|---|\n| b | 2 |", "table"),
+    ("relative-ref", "see [40 S1](<crafty/references/40-collab-github.md>)", "span"),
 ]
 
 HARNESS = r"""
@@ -34,17 +40,22 @@ const endMarker = 'const md = { renderMarkdown }'
 const stop = source.indexOf(endMarker, start)
 if (stop < 0) { console.log('FAIL no renderer binding'); process.exit(2) }
 const section = source.slice(start, stop)
-const h = (tag, props, ...children) => ({ tag, props, children: children.flat() })
+const h = (tag, props, ...children) => ({ tag, props, children: children.flat(Infinity) })
 const React = { createElement: h }
 const factory = new Function('React', 'h', section + '\nreturn { renderMarkdown }')
 const api = factory(React, h)
 const cases = JSON.parse(process.argv[3])
 let failures = 0
+/** Depth-first tag search: a block may be wrapped (a table in a scroll wrapper, inline markup in a paragraph). */
+const hasTag = (nodes, tag) => (nodes ?? []).some((n) => n !== null && typeof n === 'object'
+  && (n.tag === tag || hasTag(n.children, tag)))
 for (const [name, input, expected] of cases) {
   let nodes
   try { nodes = api.renderMarkdown(input) } catch (e) { console.log('FAIL ' + name + ': ' + e.message); failures++; continue }
-  const tags = (nodes ?? []).map((n) => n.tag)
-  if (!tags.includes(expected)) { console.log('FAIL ' + name + ': expected ' + expected + ' got ' + tags.join(',')); failures++ }
+  const tags = []
+  const collect = (list) => { for (const n of list ?? []) { if (n !== null && typeof n === 'object') { tags.push(n.tag); collect(n.children) } } }
+  collect(nodes)
+  if (!hasTag(nodes, expected)) { console.log('FAIL ' + name + ': expected ' + expected + ' got ' + tags.join(',')); failures++ }
   else console.log('ok   ' + name + ': ' + tags.join(','))
 }
 const empty = api.renderMarkdown('')

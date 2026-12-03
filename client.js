@@ -35,7 +35,19 @@ window.__ModuleLoader__.load({
         else if (type === 'strong') out.push(h('strong', { key }, value))
         else if (type === 'em') out.push(h('em', { key }, value))
         else if (type === 'link') out.push(h('a', { key, href: extra, target: '_blank', rel: 'noreferrer noopener', className: 'dshbtw-md-link' }, value))
-        else out.push(value)
+        else if (type === 'ref') {
+          // A repository-relative destination (`[40 §1](<crafty/references/40.md>)`)
+          // has no URL to navigate to in this bundle, so it degrades to the label plus
+          // a muted path instead of leaking raw Markdown into the answer.
+          out.push(
+            h(
+              'span',
+              { key, className: 'dshbtw-md-ref' },
+              h('span', { key: `${key}-label` }, value),
+              h('span', { key: `${key}-path`, className: 'dshbtw-md-ref-path' }, extra),
+            ),
+          )
+        } else out.push(value)
       }
 
       while (rest.length > 0) {
@@ -51,9 +63,12 @@ window.__ModuleLoader__.load({
           rest = rest.slice(strong[0].length)
           continue
         }
-        const link = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/u.exec(rest)
+        // `[label](url)`, `[label](<repo/path.md>)`, and `[label](<path with spaces>)`.
+        const link = /^\[([^\]]+)\]\((?:<([^>\n]*)>|([^\s)]+))\)/u.exec(rest)
         if (link !== null) {
-          push('link', link[1], link[2])
+          const target = link[2] ?? link[3] ?? ''
+          if (/^https?:\/\//iu.test(target)) push('link', link[1], target)
+          else push('ref', link[1], target)
           rest = rest.slice(link[0].length)
           continue
         }
@@ -92,11 +107,123 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Split one GFM table row into trimmed cells.
+     *
+     * Outer pipes are optional and one level of `\|` escaping is honoured, so
+     * `| a | b |`, `a | b`, and `| a \| b |` all read correctly.
+     *
+     * @param row - one source line of a table.
+     * @returns the cell texts, without their surrounding whitespace.
+     */
+    function tableCells(row) {
+      let text = row.trim()
+      if (text.startsWith('|')) text = text.slice(1)
+      if (text.endsWith('|')) text = text.slice(0, -1)
+      const cells = []
+      let current = ''
+      for (let index = 0; index < text.length; index += 1) {
+        const char = text[index]
+        if (char === '\\' && text[index + 1] === '|') {
+          current += '|'
+          index += 1
+          continue
+        }
+        if (char === '|') {
+          cells.push(current.trim())
+          current = ''
+          continue
+        }
+        current += char
+      }
+      cells.push(current.trim())
+      return cells
+    }
+
+    /**
+     * Read the `--- | :---: | ---:` alignment row of a GFM table.
+     *
+     * @param row - the line under a table header.
+     * @returns one `left`/`center`/`right`/`null` entry per column, or `null` when the row is not a delimiter.
+     */
+    function tableAlignments(row) {
+      const cells = tableCells(row)
+      if (cells.length === 0) return null
+      const alignments = []
+      for (const cell of cells) {
+        if (!/^:?-{3,}:?$/u.test(cell)) return null
+        const left = cell.startsWith(':')
+        const right = cell.endsWith(':')
+        alignments.push(left && right ? 'center' : right ? 'right' : left ? 'left' : null)
+      }
+      return alignments
+    }
+
+    /**
+     * Recognize a GFM table that starts at one line.
+     *
+     * @param lines - all source lines.
+     * @param at - index of the candidate header row.
+     * @returns the header cells and alignments, or `null` when no table starts there.
+     */
+    function tableAt(lines, at) {
+      if (at + 1 >= lines.length) return null
+      const header = lines[at]
+      if (!header.includes('|')) return null
+      const alignments = tableAlignments(lines[at + 1])
+      if (alignments === null) return null
+      const cells = tableCells(header)
+      if (cells.length === 0 || cells.length !== alignments.length) return null
+      return { cells, alignments }
+    }
+
+    /**
+     * Render one GFM table: header row, delimiter alignment, then body rows.
+     *
+     * @param header - header cell texts.
+     * @param alignments - per-column alignment read from the delimiter row.
+     * @param rows - body rows, each one array of cell texts.
+     * @param key - React key for the wrapper.
+     * @returns the wrapped table element.
+     */
+    function renderTable(header, alignments, rows, key) {
+      const alignOf = (at) => (alignments[at] === 'center' ? 'center' : alignments[at] === 'right' ? 'right' : 'left')
+      return h(
+        'div',
+        { key, className: 'dshbtw-md-tablewrap' },
+        h(
+          'table',
+          { key: 'table', className: 'dshbtw-md-table' },
+          h(
+            'thead',
+            { key: 'head' },
+            h(
+              'tr',
+              { key: 'head-row' },
+              header.map((cell, at) => h('th', { key: `h${at}`, style: { textAlign: alignOf(at) } }, inline(cell, `${key}-h${at}`))),
+            ),
+          ),
+          h(
+            'tbody',
+            { key: 'body' },
+            rows.map((row, rowAt) =>
+              h(
+                'tr',
+                { key: `r${rowAt}` },
+                row.map((cell, at) => h('td', { key: `d${at}`, style: { textAlign: alignOf(at) } }, inline(cell, `${key}-${rowAt}-${at}`))),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+
+    /**
      * Render Markdown source into React elements.
      *
-     * Supported: fenced and indented code, ATX headings, bullet and ordered
-     * lists (one level of nesting), blockquotes, horizontal rules, paragraphs,
-     * and the inline subset above. Unknown syntax degrades to plain text.
+     * Supported: fenced and indented code, ATX headings, GFM tables, bullet and
+     * ordered lists (one level of nesting), blockquotes, horizontal rules,
+     * paragraphs, and the inline subset above. Unknown syntax degrades to plain
+     * text.
      *
      * @param source - raw answer text.
      * @returns React children.
@@ -123,6 +250,24 @@ window.__ModuleLoader__.load({
           }
           index += 1
           blocks.push(h('pre', { key: `k${key}`, className: 'dshbtw-md-pre' }, h('code', null, body.join('\n'))))
+          key += 1
+          continue
+        }
+
+        // GFM table: a header row followed by a `--- | :---:` delimiter row.
+        const table = tableAt(lines, index)
+        if (table !== null) {
+          index += 2
+          const rows = []
+          while (index < lines.length) {
+            const row = lines[index]
+            if (row.trim() === '' || !row.includes('|')) break
+            const cells = tableCells(row)
+            if (cells.length !== table.cells.length) break
+            rows.push(cells)
+            index += 1
+          }
+          blocks.push(renderTable(table.cells, table.alignments, rows, `k${key}`))
           key += 1
           continue
         }
@@ -206,6 +351,7 @@ window.__ModuleLoader__.load({
           const candidate = lines[index]
           if (candidate.trim() === '') break
           if (/^\s*(```|~~~|#{1,6}\s|>\s?|[-*+]\s|\d+[.)]\s)/u.test(candidate)) break
+          if (tableAt(lines, index) !== null) break
           paragraph.push(candidate)
           index += 1
         }
@@ -419,6 +565,16 @@ window.__ModuleLoader__.load({
       '.dshbtw-md-hr{margin:8px 0;border:0;border-top:0.5px solid var(--dsw-alias-border-l1)}',
       '.dshbtw-md-link{color:var(--dsw-alias-brand-primary);text-decoration:none}',
       '.dshbtw-md-link:hover{text-decoration:underline}',
+      '.dshbtw-md-tablewrap{margin:6px 0;overflow-x:auto;border:0.5px solid var(--dsw-alias-border-l1);border-radius:6px}',
+      '.dshbtw-md-table{width:100%;border-collapse:collapse;font-size:12px;line-height:17px}',
+      '.dshbtw-md-table th{padding:4px 7px;text-align:left;font-weight:600;background:var(--dsw-alias-bg-layer-2);',
+      'border-bottom:0.5px solid var(--dsw-alias-border-l1)}',
+      '.dshbtw-md-table td{padding:4px 7px;text-align:left;vertical-align:top;',
+      'border-bottom:0.5px solid var(--dsw-alias-border-l1);word-break:break-word;overflow-wrap:anywhere}',
+      '.dshbtw-md-table tr:last-child td{border-bottom:0}',
+      '.dshbtw-md-ref{color:var(--dsw-alias-label-secondary)}',
+      '.dshbtw-md-ref-path{margin-left:4px;color:var(--dsw-alias-state-idle-primary);',
+      'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}',
       '.dshbtw-follow{display:flex;align-items:center;gap:6px;margin-top:4px}',
       '.dshbtw-follow-input{flex:1;min-width:0;height:24px;padding:0 8px;border:0.5px solid var(--dsw-alias-border-l1);',
       'border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px}',
